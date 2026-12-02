@@ -37,11 +37,11 @@
 
 // Apple Clang on Intel produces corrupt bitstreams with several of the
 // scalar optimizations below (branchless VLC drain, 64-bit MagSgn, etc.)
-// for reasons not yet identified. Since this file is x86-only, the guard
-// does not affect Apple Silicon builds (which use NEON, not AVX-512).
-#if defined(__apple_build_version__)
-#include "ojph_block_encoder_avx512_apple.h"
-#else
+// for reasons not yet identified. This translation unit is left empty
+// under Apple Clang; ojph_codeblock_fun.cpp then keeps the AVX2 encoder.
+// The guard does not affect Apple Silicon builds (which use NEON, not
+// AVX-512).
+#if !defined(__apple_build_version__)
 
 #include "ojph_arch.h"
 #if defined(OJPH_ARCH_X86_64)
