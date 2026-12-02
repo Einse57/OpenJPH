@@ -79,9 +79,17 @@ namespace ojph {
                                    ojph::mem_elastic_allocator *elastic,
                                    ojph::coded_lists *& coded);
 
+    void
+      ojph_encode_codeblock_wasm(ui32* buf, ui32 missing_msbs,
+                                 ui32 num_passes, ui32 width, ui32 height,
+                                 ui32 stride, ui32* lengths,
+                                 ojph::mem_elastic_allocator *elastic,
+                                 ojph::coded_lists *& coded);
+
     bool initialize_block_encoder_tables();
     bool initialize_block_encoder_tables_avx2();
     bool initialize_block_encoder_tables_avx512();
+    bool initialize_block_encoder_tables_wasm();
   }
 }
 

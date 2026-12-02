@@ -319,7 +319,7 @@ namespace ojph {
         tx_to_cb32 = wasm_irv_tx_to_cb32;
         tx_from_cb32 = wasm_irv_tx_from_cb32;
       }
-      encode_cb32 = ojph_encode_codeblock32;
+      encode_cb32 = ojph_encode_codeblock_wasm;
 
       decode_cb64 = ojph_decode_codeblock64;
       find_max_val64 = wasm_find_max_val64;
@@ -334,6 +334,8 @@ namespace ojph {
       }
       encode_cb64 = ojph_encode_codeblock64;
       bool result = initialize_block_encoder_tables();
+      assert(result);
+      result = initialize_block_encoder_tables_wasm();
       assert(result); ojph_unused(result);
 
 #endif // !OJPH_ENABLE_WASM_SIMD
