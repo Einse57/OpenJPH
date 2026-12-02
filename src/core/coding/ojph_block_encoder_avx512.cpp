@@ -6,6 +6,7 @@
 // Copyright (c) 2019, Kakadu Software Pty Ltd, Australia
 // Copyright (c) 2019, The University of New South Wales, Australia
 // Copyright (c) 2023, Intel Corporation
+// Copyright (c) 2026, Osamu Watanabe
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,6 +34,14 @@
 // This file is part of the OpenJPH software implementation.
 // File: ojph_block_encoder_avx512.cpp
 //***************************************************************************/
+
+// Apple Clang on Intel produces corrupt bitstreams with several of the
+// scalar optimizations below (branchless VLC drain, 64-bit MagSgn, etc.)
+// for reasons not yet identified. Since this file is x86-only, the guard
+// does not affect Apple Silicon builds (which use NEON, not AVX-512).
+#if defined(__apple_build_version__)
+#include "ojph_block_encoder_avx512_apple.h"
+#else
 
 #include "ojph_arch.h"
 #if defined(OJPH_ARCH_X86_64)
@@ -1296,3 +1305,4 @@ void ojph_encode_codeblock_avx512(ui32* buf, ui32 missing_msbs,
 } /* namespace ojph */
 
 #endif
+#endif // !defined(__apple_build_version__)
