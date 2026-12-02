@@ -645,882 +645,476 @@ namespace ojph {
     }
 
     /////////////////////////////////////////////////////////////////////////
-    // 256-bit vectors as pairs of 128-bit WASM SIMD registers
+    // SIMD kernels
     /////////////////////////////////////////////////////////////////////////
-    // The encoder kernels below follow the AVX2 encoder one-to-one; each
-    // 8 x 32-bit vector is held as two v128_t registers, lo holding lanes
-    // 0-3 and hi holding lanes 4-7.  The helpers reproduce the semantics of
-    // the corresponding AVX2 intrinsics bit for bit, including the
-    // per-128-bit-lane behaviour of unpack and the cross-lane permutes.
+    // Each iteration processes 8 columns of 2 lines, that is 4 quads; lane
+    // i of a v128_t holds the data of quad i.  Within a quad, samples are
+    // numbered 0 (top-left), 1 (bottom-left), 2 (top-right) and
+    // 3 (bottom-right).
 
-    struct v256 { v128_t lo, hi; };
-
-    static inline v256 v256_make(v128_t lo, v128_t hi)
-    { v256 r; r.lo = lo; r.hi = hi; return r; }
-
-    static inline v256 v256_setzero_si256()
-    { return v256_make(wasm_i32x4_splat(0), wasm_i32x4_splat(0)); }
-
-    static inline v256 v256_set1_epi32(int a)
-    { return v256_make(wasm_i32x4_splat(a), wasm_i32x4_splat(a)); }
-
-    static inline v256 v256_loadu(const void* p)
+    //////////////////////////////////////////////////////////////////////////
+    // count of leading zeros of each 32-bit lane, 32 for 0; the integer is
+    // converted to float and the exponent read back
+    static inline v128_t lzcnt_u32x4(v128_t v)
     {
-      const ui8* bp = (const ui8*)p;
-      return v256_make(wasm_v128_load(bp), wasm_v128_load(bp + 16));
+      // keep the 8 MSBs so the conversion cannot round up
+      v = wasm_v128_andnot(v, wasm_u32x4_shr(v, 8));
+      v = wasm_f32x4_convert_i32x4(v);
+      v = wasm_u32x4_shr(v, 23);                           // exponent
+      v = wasm_u16x8_sub_sat(wasm_i32x4_splat(158), v);    // undo bias
+      v = wasm_i16x8_min(v, wasm_i32x4_splat(32));         // clamp at 32
+      return v;
     }
 
-    static inline void v256_storeu(void* p, v256 a)
+    //////////////////////////////////////////////////////////////////////////
+    // (1 << n) for each lane, n in [0, 31]; 2^n is formed as a float and
+    // converted to an unsigned integer
+    static inline v128_t pow2_u32x4(v128_t n)
     {
-      ui8* bp = (ui8*)p;
-      wasm_v128_store(bp, a.lo);
-      wasm_v128_store(bp + 16, a.hi);
+      v128_t f = wasm_i32x4_shl(wasm_i32x4_add(n, wasm_i32x4_splat(127)), 23);
+      return wasm_u32x4_trunc_sat_f32x4(f);
     }
 
-    static inline v256 v256_add_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_add(a.lo, b.lo), wasm_i32x4_add(a.hi, b.hi)); }
-
-    static inline v256 v256_sub_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_sub(a.lo, b.lo), wasm_i32x4_sub(a.hi, b.hi)); }
-
-    static inline v256 v256_and_si256(v256 a, v256 b)
-    { return v256_make(wasm_v128_and(a.lo, b.lo), wasm_v128_and(a.hi, b.hi)); }
-
-    // (~a) & b, as _mm256_andnot_si256
-    static inline v256 v256_andnot_si256(v256 a, v256 b)
+    //////////////////////////////////////////////////////////////////////////
+    // e_q, s (v_n) for the 4 samples of each quad, rho and e_qmax.
+    // src[0], src[1] hold the 8 samples of the upper line, src[2], src[3]
+    // those of the lower line.
+    static inline void
+    proc_pixel(const v128_t *src, ui32 p, v128_t *eq_vec, v128_t *s_vec,
+               v128_t &rho_vec, v128_t &e_qmax_vec)
     {
-      return v256_make(wasm_v128_andnot(b.lo, a.lo),
-                       wasm_v128_andnot(b.hi, a.hi));
+      v128_t t[4];
+      t[0] = wasm_i32x4_shuffle(src[0], src[1], 0, 2, 4, 6);
+      t[1] = wasm_i32x4_shuffle(src[2], src[3], 0, 2, 4, 6);
+      t[2] = wasm_i32x4_shuffle(src[0], src[1], 1, 3, 5, 7);
+      t[3] = wasm_i32x4_shuffle(src[2], src[3], 1, 3, 5, 7);
+
+      const v128_t zero = wasm_i32x4_splat(0);
+      const v128_t one = wasm_i32x4_splat(1);
+      v128_t rho[4];
+      for (int i = 0; i < 4; ++i)
+      {
+        v128_t val = wasm_i32x4_add(t[i], t[i]);  // multiply by 2, drop sign
+        val = wasm_u32x4_shr(val, p);             // 2 \mu_p + x
+        val = wasm_v128_and(val, wasm_i32x4_splat((int)~1u)); // 2 \mu_p
+        v128_t nz = wasm_v128_not(wasm_i32x4_eq(val, zero));  // val != 0
+
+        // e_q = 32 - count_leading_zeros(--val); // 2\mu_p - 1
+        val = wasm_i32x4_sub(val, one);
+        v128_t eq = wasm_i32x4_sub(wasm_i32x4_splat(32), lzcnt_u32x4(val));
+
+        // s = --val + (t >> 31); // v_n = 2(\mu_p-1) + s_n
+        val = wasm_i32x4_sub(val, one);
+        v128_t s = wasm_i32x4_add(wasm_u32x4_shr(t[i], 31), val);
+
+        eq_vec[i] = wasm_v128_and(eq, nz);
+        s_vec[i] = wasm_v128_and(s, nz);
+        rho[i] = wasm_u32x4_shr(nz, 31);
+      }
+
+      e_qmax_vec = wasm_i32x4_max(wasm_i32x4_max(eq_vec[0], eq_vec[1]),
+                                  wasm_i32x4_max(eq_vec[2], eq_vec[3]));
+      rho_vec = wasm_v128_or(
+        wasm_v128_or(rho[0], wasm_i32x4_shl(rho[1], 1)),
+        wasm_v128_or(wasm_i32x4_shl(rho[2], 2), wasm_i32x4_shl(rho[3], 3)));
     }
 
-    static inline v256 v256_or_si256(v256 a, v256 b)
-    { return v256_make(wasm_v128_or(a.lo, b.lo), wasm_v128_or(a.hi, b.hi)); }
-
-    static inline v256 v256_xor_si256(v256 a, v256 b)
-    { return v256_make(wasm_v128_xor(a.lo, b.lo), wasm_v128_xor(a.hi, b.hi)); }
-
-    // AVX2 shifts by a count of 32 or more give zero; WASM shifts take the
-    // count modulo 32, hence the explicit check.
-    static inline v256 v256_srli_epi32(v256 a, int n)
+    //////////////////////////////////////////////////////////////////////////
+    static inline void
+    proc_ms_encode(ms_struct *msp, v128_t tuple_vec, v128_t uq_vec,
+                   v128_t rho_vec, const v128_t *s_vec)
     {
-      if ((unsigned)n > 31) return v256_setzero_si256();
-      return v256_make(wasm_u32x4_shr(a.lo, (ui32)n),
-                       wasm_u32x4_shr(a.hi, (ui32)n));
-    }
+      const v128_t zero = wasm_i32x4_splat(0);
+      if (wasm_i32x4_bitmask(wasm_i32x4_eq(rho_vec, zero)) == 0xF)
+        return; // no significant sample, nothing to code
 
-    static inline v256 v256_slli_epi32(v256 a, int n)
-    {
-      if ((unsigned)n > 31) return v256_setzero_si256();
-      return v256_make(wasm_i32x4_shl(a.lo, (ui32)n),
-                       wasm_i32x4_shl(a.hi, (ui32)n));
-    }
+      // m = (rho[i] & (1 << j)) ? Uq[i] - ((tuple[i] >> j) & 1) : 0;
+      // cwd = s & ((1U << m) - 1)
+      // Uq <= 31, so m is in [0, 31]
+      v128_t m_vec[4], cwd_vec[4];
+      for (int j = 0; j < 4; ++j)
+      {
+        const v128_t bit = wasm_i32x4_splat(1 << j);
+        v128_t t = wasm_u32x4_shr(wasm_v128_and(tuple_vec, bit), (ui32)j);
+        t = wasm_i32x4_sub(uq_vec, t);
+        v128_t sig = wasm_v128_not(
+          wasm_i32x4_eq(wasm_v128_and(rho_vec, bit), zero));
+        m_vec[j] = wasm_v128_and(sig, t);
+        v128_t mask =
+          wasm_i32x4_sub(pow2_u32x4(m_vec[j]), wasm_i32x4_splat(1));
+        cwd_vec[j] = wasm_v128_and(mask, s_vec[j]);
+      }
 
-    static inline v256 v256_cmpeq_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_eq(a.lo, b.lo), wasm_i32x4_eq(a.hi, b.hi)); }
+      // pairs of samples are joined in 64-bit lanes:
+      // cwd01 = cwd0 + cwd1 * 2^m0 (same as cwd0 | cwd1 << m0)
+      v128_t p0 = pow2_u32x4(m_vec[0]), p2 = pow2_u32x4(m_vec[2]);
+      v128_t c01[2], c23[2];
+      c01[0] = wasm_i64x2_add(wasm_u64x2_extend_low_u32x4(cwd_vec[0]),
+        wasm_i64x2_mul(wasm_u64x2_extend_low_u32x4(cwd_vec[1]),
+                       wasm_u64x2_extend_low_u32x4(p0)));
+      c01[1] = wasm_i64x2_add(wasm_u64x2_extend_high_u32x4(cwd_vec[0]),
+        wasm_i64x2_mul(wasm_u64x2_extend_high_u32x4(cwd_vec[1]),
+                       wasm_u64x2_extend_high_u32x4(p0)));
+      c23[0] = wasm_i64x2_add(wasm_u64x2_extend_low_u32x4(cwd_vec[2]),
+        wasm_i64x2_mul(wasm_u64x2_extend_low_u32x4(cwd_vec[3]),
+                       wasm_u64x2_extend_low_u32x4(p2)));
+      c23[1] = wasm_i64x2_add(wasm_u64x2_extend_high_u32x4(cwd_vec[2]),
+        wasm_i64x2_mul(wasm_u64x2_extend_high_u32x4(cwd_vec[3]),
+                       wasm_u64x2_extend_high_u32x4(p2)));
+      v128_t l01 = wasm_i32x4_add(m_vec[0], m_vec[1]);
+      v128_t l23 = wasm_i32x4_add(m_vec[2], m_vec[3]);
 
-    static inline v256 v256_cmpgt_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_gt(a.lo, b.lo), wasm_i32x4_gt(a.hi, b.hi)); }
+      ui64 cwd01[4], cwd23[4];
+      int len01[4], len23[4];
+      wasm_v128_store(cwd01, c01[0]); wasm_v128_store(cwd01 + 2, c01[1]);
+      wasm_v128_store(cwd23, c23[0]); wasm_v128_store(cwd23 + 2, c23[1]);
+      wasm_v128_store(len01, l01);
+      wasm_v128_store(len23, l23);
 
-    static inline v256 v256_max_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_max(a.lo, b.lo), wasm_i32x4_max(a.hi, b.hi)); }
-
-    static inline v256 v256_min_epi32(v256 a, v256 b)
-    { return v256_make(wasm_i32x4_min(a.lo, b.lo), wasm_i32x4_min(a.hi, b.hi)); }
-
-    static inline v256 v256_min_epi16(v256 a, v256 b)
-    { return v256_make(wasm_i16x8_min(a.lo, b.lo), wasm_i16x8_min(a.hi, b.hi)); }
-
-    static inline v256 v256_subs_epu16(v256 a, v256 b)
-    {
-      return v256_make(wasm_u16x8_sub_sat(a.lo, b.lo),
-                       wasm_u16x8_sub_sat(a.hi, b.hi));
-    }
-
-    // bit pattern of the float conversion, as
-    // _mm256_castps_si256(_mm256_cvtepi32_ps(v)); both round to nearest
-    static inline v256 v256_cvtepi32_ps_bits(v256 a)
-    {
-      return v256_make(wasm_f32x4_convert_i32x4(a.lo),
-                       wasm_f32x4_convert_i32x4(a.hi));
-    }
-
-    // unpack operations work within each 128-bit half, as in AVX2
-    static inline v256 v256_unpacklo_epi32(v256 a, v256 b)
-    {
-      return v256_make(wasm_i32x4_shuffle(a.lo, b.lo, 0, 4, 1, 5),
-                       wasm_i32x4_shuffle(a.hi, b.hi, 0, 4, 1, 5));
-    }
-
-    static inline v256 v256_unpackhi_epi32(v256 a, v256 b)
-    {
-      return v256_make(wasm_i32x4_shuffle(a.lo, b.lo, 2, 6, 3, 7),
-                       wasm_i32x4_shuffle(a.hi, b.hi, 2, 6, 3, 7));
-    }
-
-    static inline v256 v256_unpacklo_epi64(v256 a, v256 b)
-    {
-      return v256_make(wasm_i64x2_shuffle(a.lo, b.lo, 0, 2),
-                       wasm_i64x2_shuffle(a.hi, b.hi, 0, 2));
-    }
-
-    static inline v256 v256_unpackhi_epi64(v256 a, v256 b)
-    {
-      return v256_make(wasm_i64x2_shuffle(a.lo, b.lo, 1, 3),
-                       wasm_i64x2_shuffle(a.hi, b.hi, 1, 3));
-    }
-
-    // _mm256_permute2x128_si256 without the zeroing bits, which are unused
-    template<int IMM>
-    static inline v256 v256_permute2x128(v256 a, v256 b)
-    {
-      const v128_t s[4] = { a.lo, a.hi, b.lo, b.hi };
-      return v256_make(s[IMM & 3], s[(IMM >> 4) & 3]);
-    }
-
-    // _mm256_permutevar8x32_epi32(a, _mm256_set_epi32(7,5,3,1,6,4,2,0))
-    static inline v256 v256_permute_even_odd(v256 a)
-    {
-      return v256_make(wasm_i32x4_shuffle(a.lo, a.hi, 0, 2, 4, 6),
-                       wasm_i32x4_shuffle(a.lo, a.hi, 1, 3, 5, 7));
-    }
-
-    // _mm256_permutevar8x32_epi32(a, right_shift), where
-    // right_shift = _mm256_set_epi32(0, 7, 6, 5, 4, 3, 2, 1)
-    static inline v256 v256_permute_right(v256 a)
-    {
-      return v256_make(wasm_i32x4_shuffle(a.lo, a.hi, 1, 2, 3, 4),
-                       wasm_i32x4_shuffle(a.hi, a.lo, 1, 2, 3, 4));
-    }
-
-    // _mm256_permutevar8x32_epi32(a, left_shift), where
-    // left_shift = _mm256_set_epi32(6, 5, 4, 3, 2, 1, 0, 7)
-    static inline v256 v256_permute_left(v256 a)
-    {
-      return v256_make(wasm_i32x4_shuffle(a.hi, a.lo, 3, 4, 5, 6),
-                       wasm_i32x4_shuffle(a.lo, a.hi, 3, 4, 5, 6));
-    }
-
-    template<int N>
-    static inline v256 v256_insert_epi32(v256 a, int v)
-    {
-      if (N < 4) a.lo = wasm_i32x4_replace_lane(a.lo, N & 3, v);
-      else       a.hi = wasm_i32x4_replace_lane(a.hi, N & 3, v);
-      return a;
-    }
-
-    template<int N>
-    static inline int v256_extract_epi32(v256 a)
-    {
-      if (N < 4) return wasm_i32x4_extract_lane(a.lo, N & 3);
-      else       return wasm_i32x4_extract_lane(a.hi, N & 3);
-    }
-
-    // lanes 6 and 7 of a are replaced by lanes 0 and 1 of b
-    static inline v256 v256_insert_lo64_to_lane3(v256 a, v256 b)
-    {
-      a.hi = wasm_i64x2_replace_lane(a.hi, 1, wasm_i64x2_extract_lane(b.lo, 0));
-      return a;
-    }
-
-    static inline int v256_cvtsi256_si32(v256 a)
-    { return wasm_i32x4_extract_lane(a.lo, 0); }
-
-    // one byte per bit, lanes 0-15 from lo and 16-31 from hi
-    static inline int v256_movemask_epi8(v256 a)
-    {
-      ui32 lo = (ui32)wasm_i8x16_bitmask(a.lo);
-      ui32 hi = (ui32)wasm_i8x16_bitmask(a.hi);
-      return (int)(lo | (hi << 16));
-    }
-
-    // per-lane variable left shift; counts above 31 give zero, as in AVX2
-    static inline v256 v256_sllv_epi32(v256 a, v256 count)
-    {
-      ui32 av[8], cv[8];
-      v256_storeu(av, a);
-      v256_storeu(cv, count);
-      for (int i = 0; i < 8; ++i)
-        av[i] = cv[i] > 31 ? 0 : av[i] << cv[i];
-      return v256_loadu(av);
-    }
-
-    // WASM SIMD has no gather; the eight table look-ups are done in scalar
-    static inline v256 v256_gather_epi32(const ui32* tbl, v256 idx)
-    {
-      ui32 iv[8];
-      v256_storeu(iv, idx);
-      return v256_make(
-        wasm_u32x4_make(tbl[iv[0]], tbl[iv[1]], tbl[iv[2]], tbl[iv[3]]),
-        wasm_u32x4_make(tbl[iv[4]], tbl[iv[5]], tbl[iv[6]], tbl[iv[7]]));
-    }
-
-
-
-// https://stackoverflow.com/a/58827596
-inline v256 v256_lzcnt_epi32(v256 v) {
-    // prevent value from being rounded up to the next power of two
-    v = v256_andnot_si256(v256_srli_epi32(v, 8), v);  // keep 8 MSB
-
-    v = v256_cvtepi32_ps_bits(v);    // convert an integer to float
-    v = v256_srli_epi32(v, 23);                   // shift down the exponent
-    v = v256_subs_epu16(v256_set1_epi32(158), v);  // undo bias
-    v = v256_min_epi16(v, v256_set1_epi32(32));    // clamp at 32
-
-    return v;
-}
-
-inline v256 v256_cmpneq_epi32(v256 v, v256 v2) {
-    return v256_xor_si256(v256_cmpeq_epi32(v, v2), v256_set1_epi32((int32_t)0xffffffff));
-}
-
-static void proc_pixel(v256 *src_vec, ui32 p,
-                       v256 *eq_vec, v256 *s_vec,
-                       v256 &rho_vec, v256 &e_qmax_vec)
-{
-    v256 val_vec[4];
-    v256 _eq_vec[4];
-    v256 _s_vec[4];
-    v256 _rho_vec[4];
-
-    for (ui32 i = 0; i < 4; ++i) {
-        /* val = t + t; //multiply by 2 and get rid of sign */
-        val_vec[i] = v256_add_epi32(src_vec[i], src_vec[i]);
-
-        /* val >>= p;  // 2 \mu_p + x */
-        val_vec[i] = v256_srli_epi32(val_vec[i], (int)p);
-
-        /* val &= ~1u; // 2 \mu_p */
-        val_vec[i] = v256_and_si256(val_vec[i], v256_set1_epi32((int)~1u));
-
-        /* if (val) { */
-        const v256 val_notmask = v256_cmpneq_epi32(val_vec[i], v256_setzero_si256());
-
-        /*   rho[i] = 1 << i;
-         *   rho is processed below.
-         */
-
-        /*   e_q[i] = 32 - (int)count_leading_ZEROs(--val); //2\mu_p - 1 */
-        val_vec[i] = v256_sub_epi32(val_vec[i], v256_set1_epi32(1));
-        _eq_vec[i] = v256_lzcnt_epi32(val_vec[i]);
-        _eq_vec[i] = v256_sub_epi32(v256_set1_epi32(32), _eq_vec[i]);
-
-        /*   e_qmax[i] = ojph_max(e_qmax[i], e_q[j]);
-         *   e_qmax is processed below
-         */
-
-        /*   s[0] = --val + (t >> 31); //v_n = 2(\mu_p-1) + s_n */
-        val_vec[i] = v256_sub_epi32(val_vec[i], v256_set1_epi32(1));
-        _s_vec[i] = v256_srli_epi32(src_vec[i], 31);
-        _s_vec[i] = v256_add_epi32(_s_vec[i], val_vec[i]);
-
-        _eq_vec[i] = v256_and_si256(_eq_vec[i], val_notmask);
-        _s_vec[i] = v256_and_si256(_s_vec[i], val_notmask);
-        val_vec[i] = v256_srli_epi32(val_notmask, 31);
-        /* } */
-    }
-
-    // v256_permute_even_odd() is the AVX2 permute with
-    // idx = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0)
-
-    /* Reorder from
-     * *_vec[0]:[0, 0], [0, 1], [0, 2], [0, 3], [0, 4], [0, 5], [0, 6], [0, 7]
-     * *_vec[1]:[1, 0], [1, 1], [1, 2], [1, 3], [1, 4], [1, 5],.[1, 6], [1, 7]
-     * *_vec[2]:[0, 8], [0, 9], [0,10], [0,11], [0,12], [0,13], [0,14], [0,15]
-     * *_vec[3]:[1, 8], [1, 9], [1,10], [1,11], [1,12], [1,13], [1,14], [1,15]
-     * to
-     * *_vec[0]:[0, 0], [0, 2], [0, 4], [0, 6], [0, 8], [0,10], [0,12], [0,14]
-     * *_vec[1]:[1, 0], [1, 2], [1, 4], [1, 6], [1, 8], [1,10], [1,12], [1,14]
-     * *_vec[2]:[0, 1], [0, 3], [0, 5], [0, 7], [0, 9], [0,11], [0,13], [0,15]
-     * *_vec[3]:[1, 1], [1, 3], [1, 5], [1, 7], [1, 9], [1,11], [1,13], [1,15]
-     */
-    v256 tmp1, tmp2;
-    for (ui32 i = 0; i < 2; ++i) {
-        tmp1 = v256_permute_even_odd(_eq_vec[0 + i]);
-        tmp2 = v256_permute_even_odd(_eq_vec[2 + i]);
-        eq_vec[0 + i] = v256_permute2x128<(0 << 0) + (2 << 4)>(tmp1, tmp2);
-        eq_vec[2 + i] = v256_permute2x128<(1 << 0) + (3 << 4)>(tmp1, tmp2);
-
-        tmp1 = v256_permute_even_odd(_s_vec[0 + i]);
-        tmp2 = v256_permute_even_odd(_s_vec[2 + i]);
-        s_vec[0 + i] = v256_permute2x128<(0 << 0) + (2 << 4)>(tmp1, tmp2);
-        s_vec[2 + i] = v256_permute2x128<(1 << 0) + (3 << 4)>(tmp1, tmp2);
-
-        tmp1 = v256_permute_even_odd(val_vec[0 + i]);
-        tmp2 = v256_permute_even_odd(val_vec[2 + i]);
-        _rho_vec[0 + i] = v256_permute2x128<(0 << 0) + (2 << 4)>(tmp1, tmp2);
-        _rho_vec[2 + i] = v256_permute2x128<(1 << 0) + (3 << 4)>(tmp1, tmp2);
-    }
-
-    e_qmax_vec = v256_max_epi32(eq_vec[0], eq_vec[1]);
-    e_qmax_vec = v256_max_epi32(e_qmax_vec, eq_vec[2]);
-    e_qmax_vec = v256_max_epi32(e_qmax_vec, eq_vec[3]);
-    _rho_vec[1] = v256_slli_epi32(_rho_vec[1], 1);
-    _rho_vec[2] = v256_slli_epi32(_rho_vec[2], 2);
-    _rho_vec[3] = v256_slli_epi32(_rho_vec[3], 3);
-    rho_vec = v256_or_si256(_rho_vec[0], _rho_vec[1]);
-    rho_vec = v256_or_si256(rho_vec, _rho_vec[2]);
-    rho_vec = v256_or_si256(rho_vec, _rho_vec[3]);
-}
-
-/* from [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, ...]
- *      [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, ...]
- *      [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, ...]
- *      [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, ...]
- *
- * to   [0x00, 0x10, 0x20, 0x30, 0x01, 0x11, 0x21, 0x31,
- *       0x02, 0x12, 0x22, 0x32, 0x03, 0x13, 0x23, 0x33]
- *
- *      [0x04, 0x14, 0x24, 0x34, 0x05, 0x15, 0x25, 0x35,
- *       0x06, 0x16, 0x26, 0x36, 0x07, 0x17, 0x27, 0x37]
- *
- *      [..]
- */
-static void rotate_matrix(v256 *matrix)
-{
-    v256 tmp1 = v256_unpacklo_epi32(matrix[0], matrix[1]);
-    v256 tmp2 = v256_unpacklo_epi32(matrix[2], matrix[3]);
-    v256 tmp3 = v256_unpackhi_epi32(matrix[0], matrix[1]);
-    v256 tmp4 = v256_unpackhi_epi32(matrix[2], matrix[3]);
-
-    matrix[0] = v256_unpacklo_epi64(tmp1, tmp2);
-    matrix[1] = v256_unpacklo_epi64(tmp3, tmp4);
-    matrix[2] = v256_unpackhi_epi64(tmp1, tmp2);
-    matrix[3] = v256_unpackhi_epi64(tmp3, tmp4);
-
-    tmp1 = v256_permute2x128<0x20>(matrix[0], matrix[2]);
-    matrix[2] = v256_permute2x128<0x31>(matrix[0], matrix[2]);
-    matrix[0] = tmp1;
-
-    tmp1 = v256_permute2x128<0x20>(matrix[1], matrix[3]);
-    matrix[3] = v256_permute2x128<0x31>(matrix[1], matrix[3]);
-    matrix[1] = tmp1;
-}
-
-static void proc_ms_encode(ms_struct *msp,
-                           v256 &tuple_vec,
-                           v256 &uq_vec,
-                           v256 &rho_vec,
-                           v256 *s_vec)
-{
-    v256 m_vec[4];
-
-    /* Prepare parameters for ms_encode */
-    /* m = (rho[i] & 1) ? Uq[i] - ((tuple[i] & 1) >> 0) : 0; */
-    auto tmp = v256_and_si256(tuple_vec, v256_set1_epi32(1));
-    tmp = v256_sub_epi32(uq_vec, tmp);
-    auto tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(1));
-    auto mask = v256_cmpneq_epi32(tmp1, v256_setzero_si256());
-    m_vec[0] = v256_and_si256(mask, tmp);
-
-    /* m = (rho[i] & 2) ? Uq[i] - ((tuple[i] & 2) >> 1) : 0; */
-    tmp = v256_and_si256(tuple_vec, v256_set1_epi32(2));
-    tmp = v256_srli_epi32(tmp, 1);
-    tmp = v256_sub_epi32(uq_vec, tmp);
-    tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(2));
-    mask = v256_cmpneq_epi32(tmp1, v256_setzero_si256());
-    m_vec[1] = v256_and_si256(mask, tmp);
-
-    /* m = (rho[i] & 4) ? Uq[i] - ((tuple[i] & 4) >> 2) : 0; */
-    tmp = v256_and_si256(tuple_vec, v256_set1_epi32(4));
-    tmp = v256_srli_epi32(tmp, 2);
-    tmp = v256_sub_epi32(uq_vec, tmp);
-    tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(4));
-    mask = v256_cmpneq_epi32(tmp1, v256_setzero_si256());
-    m_vec[2] = v256_and_si256(mask, tmp);
-
-    /* m = (rho[i] & 8) ? Uq[i] - ((tuple[i] & 8) >> 3) : 0; */
-    tmp = v256_and_si256(tuple_vec, v256_set1_epi32(8));
-    tmp = v256_srli_epi32(tmp, 3);
-    tmp = v256_sub_epi32(uq_vec, tmp);
-    tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(8));
-    mask = v256_cmpneq_epi32(tmp1, v256_setzero_si256());
-    m_vec[3] = v256_and_si256(mask, tmp);
-
-    rotate_matrix(m_vec);
-    rotate_matrix(s_vec);
-
-    ui32 cwd[8];
-    int cwd_len[8];
-
-    /* Each iteration process 8 bytes * 2 lines */
-    for (ui32 i = 0; i < 4; ++i) {
-        /* cwd = s[i * 4 + 0] & ((1U << m) - 1)
-         * cwd_len = m
-         */
-        v256_storeu(cwd_len, m_vec[i]);
-        tmp = v256_sllv_epi32(v256_set1_epi32(1), m_vec[i]);
-        tmp = v256_sub_epi32(tmp, v256_set1_epi32(1));
-        tmp = v256_and_si256(tmp, s_vec[i]);
-        v256_storeu(cwd, tmp);
-
-        for (ui32 j = 0; j < 4; j += 2) {
-            ui32 idx0 = j * 2;
-            ui64 _cwd     = cwd[idx0];
-            int  _cwd_len = cwd_len[idx0];
-            _cwd     |= ((ui64)cwd[idx0 + 1]) << _cwd_len;
-            _cwd_len += cwd_len[idx0 + 1];
-
-            ui32 idx1 = (j + 1) * 2;
-            int len1 = cwd_len[idx1] + cwd_len[idx1 + 1];
-            if (likely(_cwd_len + len1 <= 64)) {
-                _cwd     |= ((ui64)cwd[idx1]) << _cwd_len;
-                _cwd_len += cwd_len[idx1];
-                _cwd     |= ((ui64)cwd[idx1 + 1]) << _cwd_len;
-                _cwd_len += cwd_len[idx1 + 1];
-                ms_encode_nodefer(msp, _cwd, _cwd_len);
-            } else {
-                ms_encode_nodefer(msp, _cwd, _cwd_len);
-                _cwd     = cwd[idx1];
-                _cwd_len = cwd_len[idx1];
-                _cwd     |= ((ui64)cwd[idx1 + 1]) << _cwd_len;
-                _cwd_len += cwd_len[idx1 + 1];
-                ms_encode_nodefer(msp, _cwd, _cwd_len);
-            }
+      for (int i = 0; i < 4; ++i)
+      {
+        if (len01[i] + len23[i] <= 64) {
+          if (len01[i] + len23[i] > 0)
+            ms_encode_nodefer(msp, cwd01[i] | (cwd23[i] << len01[i]),
+                              len01[i] + len23[i]);
         }
+        else {
+          ms_encode_nodefer(msp, cwd01[i], len01[i]);
+          ms_encode_nodefer(msp, cwd23[i], len23[i]);
+        }
+      }
+      ms_drain(msp);
     }
-    ms_drain(msp);
-}
 
-static v256 cal_eps_vec(v256 *eq_vec, v256 &u_q_vec,
-                           v256 &e_qmax_vec)
-{
-    /* if (u_q[i] > 0) {
-     *     eps[i] |= (e_q[i * 4 + 0] == e_qmax[i]);
-     *     eps[i] |= (e_q[i * 4 + 1] == e_qmax[i]) << 1;
-     *     eps[i] |= (e_q[i * 4 + 2] == e_qmax[i]) << 2;
-     *     eps[i] |= (e_q[i * 4 + 3] == e_qmax[i]) << 3;
-     * }
-     */
-    auto u_q_mask = v256_cmpgt_epi32(u_q_vec, v256_setzero_si256());
-
-    auto mask = v256_cmpeq_epi32(eq_vec[0], e_qmax_vec);
-    auto eps_vec = v256_srli_epi32(mask, 31);
-
-    mask = v256_cmpeq_epi32(eq_vec[1], e_qmax_vec);
-    auto tmp = v256_srli_epi32(mask, 31);
-    tmp = v256_slli_epi32(tmp, 1);
-    eps_vec = v256_or_si256(eps_vec, tmp);
-
-    mask = v256_cmpeq_epi32(eq_vec[2], e_qmax_vec);
-    tmp = v256_srli_epi32(mask, 31);
-    tmp = v256_slli_epi32(tmp, 2);
-    eps_vec = v256_or_si256(eps_vec, tmp);
-
-    mask = v256_cmpeq_epi32(eq_vec[3], e_qmax_vec);
-    tmp = v256_srli_epi32(mask, 31);
-    tmp = v256_slli_epi32(tmp, 3);
-    eps_vec = v256_or_si256(eps_vec, tmp);
-
-    return  v256_and_si256(u_q_mask, eps_vec);
-}
-
-static void update_lep(ui32 x, v256 &prev_e_val_vec,
-                       v256 *eq_vec, v256 *e_val_vec)
-{
-    /* lep[0] = ojph_max(lep[0], (ui8)e_q[1]); lep++;
-     * lep[0] = (ui8)e_q[3];
-     * Compare e_q[1] with e_q[3] of the prevous round.
-     */
-    auto tmp = v256_permute_left(eq_vec[3]);
-    tmp = v256_insert_epi32<0>(tmp, v256_cvtsi256_si32(prev_e_val_vec));
-    prev_e_val_vec = v256_insert_epi32<0>(v256_setzero_si256(), v256_extract_epi32<7>(eq_vec[3]));
-    e_val_vec[x] = v256_max_epi32(eq_vec[1], tmp);
-}
-
-
-static void update_lcxp(ui32 x, v256 &prev_cx_val_vec,
-                        v256 &rho_vec, v256 *cx_val_vec)
-{
-    /* lcxp[0] = (ui8)(lcxp[0] | (ui8)((rho[0] & 2) >> 1)); lcxp++;
-     * lcxp[0] = (ui8)((rho[0] & 8) >> 3);
-     * Or (rho[0] & 2) and (rho[0] of the previous round & 8).
-     */
-    auto tmp = v256_permute_left(rho_vec);
-    tmp = v256_insert_epi32<0>(tmp, v256_cvtsi256_si32(prev_cx_val_vec));
-    prev_cx_val_vec = v256_insert_epi32<0>(v256_setzero_si256(), v256_extract_epi32<7>(rho_vec));
-
-    tmp = v256_and_si256(tmp, v256_set1_epi32(8));
-    tmp = v256_srli_epi32(tmp, 3);
-
-    auto tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(2));
-    tmp1 = v256_srli_epi32(tmp1, 1);
-    cx_val_vec[x] = v256_or_si256(tmp, tmp1);
-}
-
-static v256 cal_tuple(v256 &cq_vec, v256 &rho_vec,
-                         v256 &eps_vec, ui32 *vlc_tbl)
-{
-    /* tuple[i] = vlc_tbl1[(c_q[i] << 8) + (rho[i] << 4) + eps[i]]; */
-    auto tmp = v256_slli_epi32(cq_vec, 8);
-    auto tmp1 = v256_slli_epi32(rho_vec, 4);
-    tmp = v256_add_epi32(tmp, tmp1);
-    tmp = v256_add_epi32(tmp, eps_vec);
-    return v256_gather_epi32(vlc_tbl, tmp);
-}
-
-static v256 proc_cq1(ui32 x, v256 *cx_val_vec, v256 &rho_vec)
-{
-    ojph_unused(x);
-    ojph_unused(cx_val_vec);
-
-    /* c_q[i + 1] = (rho[i] >> 1) | (rho[i] & 1); */
-    auto tmp = v256_srli_epi32(rho_vec, 1);
-    auto tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(1));
-    return v256_or_si256(tmp, tmp1);
-}
-
-static v256 proc_cq2(ui32 x, v256 *cx_val_vec, v256 &rho_vec)
-{
-    // c_q[i + 1] = (lcxp[i + 1] + (lcxp[i + 2] << 2))
-    //            | (((rho[i] & 4) >> 1) | ((rho[i] & 8) >> 2));
-    auto lcxp1_vec = v256_permute_right(cx_val_vec[x]);
-    auto tmp = v256_permute_right(lcxp1_vec);
-
-    tmp = v256_insert_lo64_to_lane3(tmp, cx_val_vec[x + 1]);
-    tmp = v256_slli_epi32(tmp, 2);
-    auto tmp1 = v256_insert_epi32<7>(lcxp1_vec,
-      v256_cvtsi256_si32(cx_val_vec[x + 1]));
-    tmp = v256_add_epi32(tmp1, tmp);
-
-    tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(4));
-    tmp1 = v256_srli_epi32(tmp1, 1);
-    tmp = v256_or_si256(tmp, tmp1);
-
-    tmp1 = v256_and_si256(rho_vec, v256_set1_epi32(8));
-    tmp1 = v256_srli_epi32(tmp1, 2);
-
-    return v256_or_si256(tmp, tmp1);
-}
-
-static void proc_mel_encode1(mel_struct *melp, v256 &cq_vec,
-                             v256 &rho_vec, v256 u_q_vec, ui32 ignore)
-{
-    int32_t mel_need_encode[8];
-    int32_t mel_need_encode2[8];
-    int32_t mel_bit[8];
-    int32_t mel_bit2[8];
-    /* Prepare mel_encode params */
-    /* if (c_q[i] == 0) { */
-    v256_storeu(mel_need_encode, v256_cmpeq_epi32(cq_vec, v256_setzero_si256()));
-    /*   mel_encode(&mel, rho[i] != 0); */
-    v256_storeu(mel_bit, v256_srli_epi32(v256_cmpneq_epi32(rho_vec, v256_setzero_si256()), 31));
-    /* } */
-
-    /*   mel_encode(&mel, ojph_min(u_q[i], u_q[i + 1]) > 2); */
-    auto tmp = v256_permute_right(u_q_vec);
-    auto tmp1 = v256_min_epi32(u_q_vec, tmp);
-    v256_storeu(mel_bit2, v256_srli_epi32(v256_cmpgt_epi32(tmp1, v256_set1_epi32(2)), 31));
-
-    /* if (u_q[i] > 0 && u_q[i + 1] > 0) { } */
-    auto need_encode2 = v256_cmpgt_epi32(u_q_vec, v256_setzero_si256());
-    v256_storeu(mel_need_encode2, v256_and_si256(need_encode2, v256_cmpgt_epi32(tmp, v256_setzero_si256())));
-
-    ui32 i_max = 8 - (ignore / 2);
-
-    for (ui32 i = 0; i < i_max; i += 2) {
-        if (mel_need_encode[i]) {
-            mel_encode(melp, mel_bit[i]);
-        }
-
-        if (i + 1 < i_max) {
-            if (mel_need_encode[i + 1]) {
-                mel_encode(melp, mel_bit[i + 1]);
-            }
-        }
-
-        if (mel_need_encode2[i]) {
-            mel_encode(melp, mel_bit2[i]);
-        }
+    //////////////////////////////////////////////////////////////////////////
+    static inline v128_t
+    cal_eps_vec(const v128_t *eq_vec, v128_t u_q_vec, v128_t e_qmax_vec)
+    {
+      // if (u_q[i] > 0) eps[i] |= (e_q[i * 4 + j] == e_qmax[i]) << j;
+      v128_t eps = wasm_u32x4_shr(wasm_i32x4_eq(eq_vec[0], e_qmax_vec), 31);
+      for (int j = 1; j < 4; ++j)
+      {
+        v128_t t = wasm_u32x4_shr(wasm_i32x4_eq(eq_vec[j], e_qmax_vec), 31);
+        eps = wasm_v128_or(eps, wasm_i32x4_shl(t, (ui32)j));
+      }
+      v128_t u_q_mask = wasm_i32x4_gt(u_q_vec, wasm_i32x4_splat(0));
+      return wasm_v128_and(u_q_mask, eps);
     }
-}
 
-static void proc_mel_encode2(mel_struct *melp, v256 &cq_vec,
-                             v256 &rho_vec, v256 u_q_vec, ui32 ignore)
-{
-    ojph_unused(u_q_vec);
+    //////////////////////////////////////////////////////////////////////////
+    // MEL for the first line pair
+    static inline void
+    proc_mel_encode1(mel_struct *melp, v128_t cq_vec, v128_t rho_vec,
+                     v128_t u_q_vec, ui32 i_max)
+    {
+      const v128_t zero = wasm_i32x4_splat(0);
+      // if (c_q[i] == 0) mel_encode(&mel, rho[i] != 0);
+      ui32 need = (ui32)wasm_i32x4_bitmask(wasm_i32x4_eq(cq_vec, zero));
+      ui32 bit = ~(ui32)wasm_i32x4_bitmask(wasm_i32x4_eq(rho_vec, zero));
+      // if (u_q[i] > 0 && u_q[i + 1] > 0)
+      //   mel_encode(&mel, ojph_min(u_q[i], u_q[i + 1]) > 2);
+      v128_t u_q1 = wasm_i32x4_shuffle(u_q_vec, u_q_vec, 1, 0, 3, 2);
+      ui32 need2 = (ui32)wasm_i32x4_bitmask(
+        wasm_v128_and(wasm_i32x4_gt(u_q_vec, zero),
+                      wasm_i32x4_gt(u_q1, zero)));
+      ui32 bit2 = (ui32)wasm_i32x4_bitmask(
+        wasm_i32x4_gt(wasm_i32x4_min(u_q_vec, u_q1), wasm_i32x4_splat(2)));
 
-    v256 need = v256_cmpeq_epi32(cq_vec, v256_setzero_si256());
-    ui32 mask = (ui32)v256_movemask_epi8(need);
-    mask &= 0x88888888;
+      for (ui32 i = 0; i < i_max; i += 2)
+      {
+        if ((need >> i) & 1)
+          mel_encode(melp, (bit >> i) & 1);
+        if (i + 1 < i_max && ((need >> (i + 1)) & 1))
+          mel_encode(melp, (bit >> (i + 1)) & 1);
+        if ((need2 >> i) & 1)
+          mel_encode(melp, (bit2 >> i) & 1);
+      }
+    }
 
-    ui32 i_max = 8 - (ignore / 2);
-    if (i_max < 8)
-        mask &= (1u << (i_max * 4)) - 1;
-
-    if (mask == 0)
+    //////////////////////////////////////////////////////////////////////////
+    // MEL for the remaining line pairs
+    static inline void
+    proc_mel_encode2(mel_struct *melp, v128_t cq_vec, v128_t rho_vec,
+                     ui32 i_max)
+    {
+      const v128_t zero = wasm_i32x4_splat(0);
+      ui32 need = (ui32)wasm_i32x4_bitmask(wasm_i32x4_eq(cq_vec, zero));
+      need &= (1u << i_max) - 1;
+      if (need == 0)
         return;
-
-    int32_t mel_bit[8];
-    v256_storeu(mel_bit,
-        v256_srli_epi32(v256_cmpneq_epi32(rho_vec, v256_setzero_si256()), 31));
-
-    while (mask) {
-        ui32 bit_pos = (ui32)count_trailing_zeros(mask);
-        ui32 i = bit_pos / 4;
-        mel_encode(melp, mel_bit[i]);
-        mask &= mask - 1;
+      ui32 bit = ~(ui32)wasm_i32x4_bitmask(wasm_i32x4_eq(rho_vec, zero));
+      while (need) {
+        ui32 i = (ui32)count_trailing_zeros(need);
+        mel_encode(melp, (bit >> i) & 1);
+        need &= need - 1;
+      }
     }
-}
 
-using fn_proc_mel_encode = void (*)(mel_struct *, v256 &, v256 &,
-                                    v256, ui32);
+    //////////////////////////////////////////////////////////////////////////
+    static inline void
+    build_vlc_uvlc_pair(const ui32 *tuple, const ui32 *u_q, ui32 i,
+                        const ui32 *uvlc_tbl, ui64 &val, int &size)
+    {
+      val = tuple[i + 0] >> 4;
+      size = tuple[i + 0] & 7;
 
-static inline void
-build_vlc_uvlc_pair(ui32 *tuple, ui32 *u_q, ui32 i,
-                    const ui32 *uvlc_tbl, ui64 &val, int &size)
-{
-    val = tuple[i + 0] >> 4;
-    size = tuple[i + 0] & 7;
+      val |= (ui64)(tuple[i + 1] >> 4) << size;
+      size += tuple[i + 1] & 7;
 
-    val |= (ui64)(tuple[i + 1] >> 4) << size;
-    size += tuple[i + 1] & 7;
+      ui32 entry = uvlc_tbl[u_q[i] * 33 + u_q[i + 1]];
+      val |= (ui64)(entry >> 5) << size;
+      size += entry & 0x1F;
+    }
 
-    ui32 entry = uvlc_tbl[u_q[i] * 33 + u_q[i + 1]];
-    val |= (ui64)(entry >> 5) << size;
-    size += entry & 0x1F;
-}
-
-static void proc_vlc_encode(vlc_struct *vlcp, ui32 *tuple,
-                            ui32 *u_q, ui32 ignore, const ui32 *uvlc_tbl)
-{
-    ui32 i_max = 8 - (ignore / 2);
-
-    ui32 i = 0;
-    for (; i + 2 < i_max; i += 4) {
+    //////////////////////////////////////////////////////////////////////////
+    static inline void
+    proc_vlc_encode(vlc_struct *vlcp, const ui32 *tuple, const ui32 *u_q,
+                    ui32 i_max, const ui32 *uvlc_tbl)
+    {
+      ui32 i = 0;
+      for (; i + 2 < i_max; i += 4) {
         ui64 val1; int size1;
         build_vlc_uvlc_pair(tuple, u_q, i, uvlc_tbl, val1, size1);
         ui64 val2; int size2;
         build_vlc_uvlc_pair(tuple, u_q, i + 2, uvlc_tbl, val2, size2);
         vlc_encode(vlcp, val1 | (val2 << size1), size1 + size2);
-    }
-    if (i < i_max) {
+      }
+      if (i < i_max) {
         ui64 val; int size;
         build_vlc_uvlc_pair(tuple, u_q, i, uvlc_tbl, val, size);
         vlc_encode(vlcp, val, size);
+      }
     }
-}
 
-template<int PASS>
-OJPH_FORCE_INLINE void encode_x_loop(
-    ui32 *sp, ui32 stride, ui32 height, ui32 y,
-    ui32 n_loop, ui32 _width, ui32 ignore, ui32 p,
-    mel_struct &mel, vlc_struct &vlc, ms_struct &ms,
-    v256 *e_val_vec, v256 &prev_e_val_vec,
-    v256 *cx_val_vec, v256 &prev_cx_val_vec,
-    ui32 &prev_cq)
-{
-    ui32 *vlc_tbl = (PASS == 1) ? vlc_tbl0 : vlc_tbl1;
+    //////////////////////////////////////////////////////////////////////////
+    template<int PASS>
+    static inline void
+    encode_x_loop(ui32 *sp, ui32 stride, ui32 height, ui32 y, ui32 n_loop,
+                  ui32 _width, ui32 ignore, ui32 p,
+                  mel_struct &mel, vlc_struct &vlc, ms_struct &ms,
+                  v128_t *e_val_vec, v128_t &prev_e_val_vec,
+                  v128_t *cx_val_vec, v128_t &prev_cx_val_vec,
+                  ui32 &prev_cq)
+    {
+      const ui32 *vlc_tbl = (PASS == 1) ? vlc_tbl0 : vlc_tbl1;
+      const ui32 *uvlc_tbl = (PASS == 1) ? uvlc_tbl_pair1 : uvlc_tbl_pair2;
+      const v128_t zero = wasm_i32x4_splat(0);
+      const v128_t one = wasm_i32x4_splat(1);
 
-    v256 tmp, tmp1;
-    v256 eq_vec[4];
-    v256 s_vec[4];
-    v256 src_vec[4];
-
-    /* 16 bytes per iteration */
-    for (ui32 x = 0; x < n_loop; ++x) {
-
-        /* t = sp[i]; */
-        if ((x == (n_loop - 1)) && (_width % 16)) {
-            ui32 tmp_buf[16] = { 0 };
-            memcpy(tmp_buf, sp, (_width % 16) * sizeof(ui32));
-            src_vec[0] = v256_loadu((tmp_buf));
-            src_vec[2] = v256_loadu((tmp_buf + 8));
-            if (y + 1 < height) {
-                memcpy(tmp_buf, sp + stride, (_width % 16) * sizeof(ui32));
-                src_vec[1] = v256_loadu((tmp_buf));
-                src_vec[3] = v256_loadu((tmp_buf + 8));
-            }
-            else {
-                src_vec[1] = v256_setzero_si256();
-                src_vec[3] = v256_setzero_si256();
-            }
+      for (ui32 x = 0; x < n_loop; ++x)
+      {
+        // t = sp[i];
+        v128_t src_vec[4];
+        if ((x == (n_loop - 1)) && (_width % 8)) {
+          ui32 tmp_buf[8] = { 0 };
+          memcpy(tmp_buf, sp, (_width % 8) * sizeof(ui32));
+          src_vec[0] = wasm_v128_load(tmp_buf);
+          src_vec[1] = wasm_v128_load(tmp_buf + 4);
+          if (y + 1 < height) {
+            memcpy(tmp_buf, sp + stride, (_width % 8) * sizeof(ui32));
+            src_vec[2] = wasm_v128_load(tmp_buf);
+            src_vec[3] = wasm_v128_load(tmp_buf + 4);
+          }
+          else
+            src_vec[2] = src_vec[3] = zero;
         }
         else {
-            src_vec[0] = v256_loadu((sp));
-            src_vec[2] = v256_loadu((sp + 8));
-
-            if (y + 1 < height) {
-                src_vec[1] = v256_loadu((sp + stride));
-                src_vec[3] = v256_loadu((sp + 8 + stride));
-            }
-            else {
-                src_vec[1] = v256_setzero_si256();
-                src_vec[3] = v256_setzero_si256();
-            }
-            sp += 16;
+          src_vec[0] = wasm_v128_load(sp);
+          src_vec[1] = wasm_v128_load(sp + 4);
+          if (y + 1 < height) {
+            src_vec[2] = wasm_v128_load(sp + stride);
+            src_vec[3] = wasm_v128_load(sp + stride + 4);
+          }
+          else
+            src_vec[2] = src_vec[3] = zero;
+          sp += 8;
         }
 
-        v256 rho_vec, e_qmax_vec;
+        v128_t eq_vec[4], s_vec[4], rho_vec, e_qmax_vec;
         proc_pixel(src_vec, p, eq_vec, s_vec, rho_vec, e_qmax_vec);
 
-        // max_e[(i + 1) % num] = ojph_max(lep[i + 1], lep[i + 2]) - 1;
-        tmp = v256_permute_right(e_val_vec[x]);
-        tmp = v256_insert_epi32<7>(tmp, v256_cvtsi256_si32(e_val_vec[x + 1]));
-
-        auto max_e_vec = v256_max_epi32(tmp, e_val_vec[x]);
-        max_e_vec = v256_sub_epi32(max_e_vec, v256_set1_epi32(1));
+        // max_e[i] = ojph_max(lep[i + 1], lep[i + 2]) - 1;
+        v128_t t = wasm_i32x4_shuffle(e_val_vec[x], e_val_vec[x + 1],
+                                      1, 2, 3, 4);
+        v128_t max_e_vec =
+          wasm_i32x4_sub(wasm_i32x4_max(t, e_val_vec[x]), one);
 
         // kappa[i] = (rho[i] & (rho[i] - 1)) ? ojph_max(1, max_e[i]) : 1;
-        tmp = v256_max_epi32(max_e_vec, v256_set1_epi32(1));
-        tmp1 = v256_sub_epi32(rho_vec, v256_set1_epi32(1));
-        tmp1 = v256_and_si256(rho_vec, tmp1);
+        v128_t cmp = wasm_i32x4_eq(
+          wasm_v128_and(rho_vec, wasm_i32x4_sub(rho_vec, one)), zero);
+        v128_t kappa_vec = wasm_i32x4_max(wasm_v128_and(cmp, one),
+          wasm_v128_andnot(wasm_i32x4_max(max_e_vec, one), cmp));
 
-        auto cmp = v256_cmpeq_epi32(tmp1, v256_setzero_si256());
-        auto kappa_vec1_ = v256_and_si256(cmp, v256_set1_epi32(1));
-        auto kappa_vec2_ = v256_and_si256(v256_xor_si256(cmp, v256_set1_epi32((int32_t)0xffffffff)), tmp);
-        const v256 kappa_vec = v256_max_epi32(kappa_vec1_, kappa_vec2_);
+        // c_q for the next quad
+        if (PASS == 1) {
+          // c_q[i + 1] = (rho[i] >> 1) | (rho[i] & 1);
+          t = wasm_v128_or(wasm_u32x4_shr(rho_vec, 1),
+                           wasm_v128_and(rho_vec, one));
+        }
+        else {
+          // c_q[i + 1] = (lcxp[i + 1] + (lcxp[i + 2] << 2))
+          //            | (((rho[i] & 4) >> 1) | ((rho[i] & 8) >> 2));
+          v128_t lcxp1 = wasm_i32x4_shuffle(cx_val_vec[x], cx_val_vec[x + 1],
+                                            1, 2, 3, 4);
+          v128_t lcxp2 = wasm_i32x4_shuffle(cx_val_vec[x], cx_val_vec[x + 1],
+                                            2, 3, 4, 5);
+          t = wasm_i32x4_add(lcxp1, wasm_i32x4_shl(lcxp2, 2));
+          t = wasm_v128_or(t, wasm_u32x4_shr(
+            wasm_v128_and(rho_vec, wasm_i32x4_splat(4)), 1));
+          t = wasm_v128_or(t, wasm_u32x4_shr(
+            wasm_v128_and(rho_vec, wasm_i32x4_splat(8)), 2));
+        }
+        v128_t cq_vec = wasm_i32x4_replace_lane(
+          wasm_i32x4_shuffle(t, t, 0, 0, 1, 2), 0, (int)prev_cq);
+        prev_cq = (ui32)wasm_i32x4_extract_lane(t, 3);
 
-        if (PASS == 1)
-            tmp = proc_cq1(x, cx_val_vec, rho_vec);
-        else
-            tmp = proc_cq2(x, cx_val_vec, rho_vec);
+        // lep[0] = ojph_max(lep[0], (ui8)e_q[1]); lep++;
+        // lep[0] = (ui8)e_q[3];
+        t = wasm_i32x4_shuffle(prev_e_val_vec, eq_vec[3], 0, 4, 5, 6);
+        prev_e_val_vec = wasm_i32x4_shuffle(eq_vec[3], zero, 3, 4, 4, 4);
+        e_val_vec[x] = wasm_i32x4_max(eq_vec[1], t);
 
-        auto cq_vec = v256_permute_left(tmp);
-        ui32 cq0 = prev_cq;
-        cq_vec = v256_insert_epi32<0>(cq_vec, (int)cq0);
-        prev_cq = (ui32)v256_extract_epi32<7>(tmp);
+        // lcxp[0] = (ui8)(lcxp[0] | (ui8)((rho[0] & 2) >> 1)); lcxp++;
+        // lcxp[0] = (ui8)((rho[0] & 8) >> 3);
+        t = wasm_i32x4_shuffle(prev_cx_val_vec, rho_vec, 0, 4, 5, 6);
+        prev_cx_val_vec = wasm_i32x4_shuffle(rho_vec, zero, 3, 4, 4, 4);
+        t = wasm_u32x4_shr(wasm_v128_and(t, wasm_i32x4_splat(8)), 3);
+        cx_val_vec[x] = wasm_v128_or(t,
+          wasm_u32x4_shr(wasm_v128_and(rho_vec, wasm_i32x4_splat(2)), 1));
 
-        update_lep(x, prev_e_val_vec, eq_vec, e_val_vec);
-        update_lcxp(x, prev_cx_val_vec, rho_vec, cx_val_vec);
+        // Uq[i] = ojph_max(e_qmax[i], kappa[i]); u_q[i] = Uq[i] - kappa[i];
+        v128_t uq_vec = wasm_i32x4_max(kappa_vec, e_qmax_vec);
+        v128_t u_q_vec = wasm_i32x4_sub(uq_vec, kappa_vec);
 
-        /* Uq[i] = ojph_max(e_qmax[i], kappa[i]); */
-        /* u_q[i] = Uq[i] - kappa[i]; */
-        auto uq_vec = v256_max_epi32(kappa_vec, e_qmax_vec);
-        auto u_q_vec = v256_sub_epi32(uq_vec, kappa_vec);
+        // tuple[i] = vlc_tbl[(c_q[i] << 8) + (rho[i] << 4) + eps[i]];
+        v128_t eps_vec = cal_eps_vec(eq_vec, u_q_vec, e_qmax_vec);
+        v128_t idx = wasm_i32x4_add(
+          wasm_i32x4_add(wasm_i32x4_shl(cq_vec, 8), wasm_i32x4_shl(rho_vec, 4)),
+          eps_vec);
+        ui32 tuple[6], u_q[6];
+        tuple[0] = vlc_tbl[wasm_u32x4_extract_lane(idx, 0)];
+        tuple[1] = vlc_tbl[wasm_u32x4_extract_lane(idx, 1)];
+        tuple[2] = vlc_tbl[wasm_u32x4_extract_lane(idx, 2)];
+        tuple[3] = vlc_tbl[wasm_u32x4_extract_lane(idx, 3)];
+        v128_t tuple_vec = wasm_v128_load(tuple);
 
-        auto eps_vec = cal_eps_vec(eq_vec, u_q_vec, e_qmax_vec);
-        v256 tuple_vec = cal_tuple(cq_vec, rho_vec, eps_vec, vlc_tbl);
         ui32 _ignore = ((n_loop - 1) == x) ? ignore : 0;
+        ui32 i_max = 4 - (_ignore / 2);
 
         if (PASS == 1)
-            proc_mel_encode1(&mel, cq_vec, rho_vec, u_q_vec, _ignore);
+          proc_mel_encode1(&mel, cq_vec, rho_vec, u_q_vec, i_max);
         else
-            proc_mel_encode2(&mel, cq_vec, rho_vec, u_q_vec, _ignore);
+          proc_mel_encode2(&mel, cq_vec, rho_vec, i_max);
 
         proc_ms_encode(&ms, tuple_vec, uq_vec, rho_vec, s_vec);
 
-        ui32 u_q[10];
-        ui32 tuple[10];
-        tuple_vec = v256_srli_epi32(tuple_vec, 4);
-        v256_storeu(tuple, tuple_vec);
-        v256_storeu(u_q, u_q_vec);
-        {
-          ui32 i_max = 8 - (_ignore / 2);
-          if (i_max & 1) { tuple[i_max] = 0; u_q[i_max] = 0; }
-          tuple[8] = 0; u_q[8] = 0;
-        }
-        proc_vlc_encode(&vlc, tuple, u_q, _ignore,
-            (PASS == 1) ? uvlc_tbl_pair1 : uvlc_tbl_pair2);
+        wasm_v128_store(tuple, wasm_u32x4_shr(tuple_vec, 4));
+        wasm_v128_store(u_q, u_q_vec);
+        if (i_max & 1) { tuple[i_max] = 0; u_q[i_max] = 0; }
+        tuple[4] = 0; u_q[4] = 0;
+        proc_vlc_encode(&vlc, tuple, u_q, i_max, uvlc_tbl);
+      }
     }
-}
 
-void ojph_encode_codeblock_wasm(ui32* buf, ui32 missing_msbs,
-                                ui32 num_passes, ui32 _width, ui32 height,
-                                ui32 stride, ui32* lengths,
-                                ojph::mem_elastic_allocator *elastic,
-                                ojph::coded_lists *& coded)
-{
-    ojph_unused(num_passes);                      //currently not used
-
-    ui32 width = (_width + 15) & ~15u;
-    ui32 ignore = width - _width;
-    const int ms_size = (16384 * 16 + 14) / 15; //more than enough
-    const int mel_vlc_size = 3072;              //more than enough
-    const int mel_size = 192;
-    const int vlc_size = mel_vlc_size - mel_size;
-
-    ui8 ms_buf[ms_size];
-    ui8 mel_vlc_buf[mel_vlc_size];
-    ui8 *mel_buf = mel_vlc_buf;
-    ui8 *vlc_buf = mel_vlc_buf + mel_size;
-
-    mel_struct mel;
-    mel_init(&mel, mel_size, mel_buf);
-    vlc_struct vlc;
-    vlc_init(&vlc, vlc_size, vlc_buf);
-    ms_struct ms;
-    ms_init(&ms, ms_size, ms_buf);
-
-    const ui32 p = 30 - missing_msbs;
-
-    //e_val: E values for a line (these are the highest set bit)
-    //cx_val: is the context values
-    //Each byte stores the info for the 2 sample. For E, it is maximum
-    // of the two samples, while for cx, it is the OR of these two samples.
-    //The maximum is between the pixel at the bottom left of one quad
-    // and the bottom right of the earlier quad. The same is true for cx.
-    //For a 1024 pixels, we need 512 bytes, the 2 extra,
-    // one for the non-existing earlier quad, and one for beyond the
-    // the end
-    // The AVX2 right_shift and left_shift lane patterns are implemented by
-    // v256_permute_right() and v256_permute_left().
-
-    ui32 n_loop = (width + 15) / 16;
-
-    v256 e_val_vec[65];
-    for (ui32 i = 0; i < ojph_min(64, n_loop); ++i)
-        e_val_vec[i] = v256_setzero_si256();
-
-    v256 prev_e_val_vec = v256_setzero_si256();
-
-    v256 cx_val_vec[65];
-    v256 prev_cx_val_vec = v256_setzero_si256();
-
-    ui32 prev_cq = 0;
-
-    v256 tmp;
-
-    /* 2 lines per iteration */
-    for (ui32 y = 0; y < height; y += 2)
+    //////////////////////////////////////////////////////////////////////////
+    void ojph_encode_codeblock_wasm(ui32* buf, ui32 missing_msbs,
+                                    ui32 num_passes, ui32 _width, ui32 height,
+                                    ui32 stride, ui32* lengths,
+                                    ojph::mem_elastic_allocator *elastic,
+                                    ojph::coded_lists *& coded)
     {
-        e_val_vec[n_loop] = prev_e_val_vec;
-        /* lcxp[0] = (ui8)((rho[0] & 8) >> 3); */
-        tmp = v256_and_si256(prev_cx_val_vec, v256_set1_epi32(8));
-        cx_val_vec[n_loop] = v256_srli_epi32(tmp, 3);
+      ojph_unused(num_passes);                      //currently not used
 
-        prev_e_val_vec = v256_setzero_si256();
-        prev_cx_val_vec = v256_setzero_si256();
+      ui32 width = (_width + 7) & ~7u;
+      ui32 ignore = width - _width;
+      const int ms_size = (16384 * 16 + 14) / 15; //more than enough
+      const int mel_vlc_size = 3072;              //more than enough
+      const int mel_size = 192;
+      const int vlc_size = mel_vlc_size - mel_size;
+
+      ui8 ms_buf[ms_size];
+      ui8 mel_vlc_buf[mel_vlc_size];
+      ui8 *mel_buf = mel_vlc_buf;
+      ui8 *vlc_buf = mel_vlc_buf + mel_size;
+
+      mel_struct mel;
+      mel_init(&mel, mel_size, mel_buf);
+      vlc_struct vlc;
+      vlc_init(&vlc, vlc_size, vlc_buf);
+      ms_struct ms;
+      ms_init(&ms, ms_size, ms_buf);
+
+      const ui32 p = 30 - missing_msbs;
+
+      //e_val: E values for a line (these are the highest set bit)
+      //cx_val: is the context values
+      //Each lane stores the info for one quad.  For E, it is the maximum
+      // of two samples, while for cx, it is the OR of these two samples.
+      //The maximum is between the pixel at the bottom left of one quad
+      // and the bottom right of the earlier quad. The same is true for cx.
+      //A code-block line of 1024 samples has 512 quads, which take 128
+      // vectors; one more vector holds the entry beyond the end.
+      const ui32 n_loop = width / 8;
+
+      v128_t e_val_vec[129];
+      for (ui32 i = 0; i < n_loop; ++i)
+        e_val_vec[i] = wasm_i32x4_splat(0);
+      v128_t prev_e_val_vec = wasm_i32x4_splat(0);
+
+      v128_t cx_val_vec[129];
+      v128_t prev_cx_val_vec = wasm_i32x4_splat(0);
+
+      ui32 prev_cq = 0;
+
+      // 2 lines per iteration
+      for (ui32 y = 0; y < height; y += 2)
+      {
+        e_val_vec[n_loop] = prev_e_val_vec;
+        // lcxp[0] = (ui8)((rho[0] & 8) >> 3);
+        cx_val_vec[n_loop] = wasm_u32x4_shr(
+          wasm_v128_and(prev_cx_val_vec, wasm_i32x4_splat(8)), 3);
+
+        prev_e_val_vec = wasm_i32x4_splat(0);
+        prev_cx_val_vec = wasm_i32x4_splat(0);
 
         ui32 *sp = buf + y * stride;
 
         if (y == 0)
-            encode_x_loop<1>(sp, stride, height, y, n_loop, _width,
-                             ignore, p, mel, vlc, ms,
-                             e_val_vec, prev_e_val_vec,
-                             cx_val_vec, prev_cx_val_vec, prev_cq);
+          encode_x_loop<1>(sp, stride, height, y, n_loop, _width,
+                           ignore, p, mel, vlc, ms,
+                           e_val_vec, prev_e_val_vec,
+                           cx_val_vec, prev_cx_val_vec, prev_cq);
         else
-            encode_x_loop<2>(sp, stride, height, y, n_loop, _width,
-                             ignore, p, mel, vlc, ms,
-                             e_val_vec, prev_e_val_vec,
-                             cx_val_vec, prev_cx_val_vec, prev_cq);
+          encode_x_loop<2>(sp, stride, height, y, n_loop, _width,
+                           ignore, p, mel, vlc, ms,
+                           e_val_vec, prev_e_val_vec,
+                           cx_val_vec, prev_cx_val_vec, prev_cq);
 
-        tmp = v256_permute_right(cx_val_vec[0]);
-        tmp = v256_slli_epi32(tmp, 2);
-        tmp = v256_add_epi32(tmp, cx_val_vec[0]);
-        prev_cq = (ui32)v256_cvtsi256_si32(tmp);
+        // c_q[0] for the next line pair = lcxp[0] + (lcxp[1] << 2)
+        prev_cq = (ui32)wasm_i32x4_extract_lane(cx_val_vec[0], 0)
+          + ((ui32)wasm_i32x4_extract_lane(cx_val_vec[0], 1) << 2);
+      }
+
+      ms_terminate(&ms);
+      vlc_drain(&vlc);
+      terminate_mel_vlc(&mel, &vlc);
+
+      //copy to elastic
+      lengths[0] = mel.pos + vlc.pos + ms.pos;
+      elastic->get_buffer(mel.pos + vlc.pos + ms.pos, coded);
+      memcpy(coded->buf, ms.buf, ms.pos);
+      memcpy(coded->buf + ms.pos, mel.buf, mel.pos);
+      memcpy(coded->buf + ms.pos + mel.pos, vlc.buf - vlc.pos + 1, vlc.pos);
+
+      // put in the interface locator word
+      ui32 num_bytes = mel.pos + vlc.pos;
+      coded->buf[lengths[0]-1] = (ui8)(num_bytes >> 4);
+      coded->buf[lengths[0]-2] = coded->buf[lengths[0]-2] & 0xF0;
+      coded->buf[lengths[0]-2] =
+          (ui8)(coded->buf[lengths[0]-2] | (num_bytes & 0xF));
+
+      coded->avail_size -= lengths[0];
     }
 
-    ms_terminate(&ms);
-    vlc_drain(&vlc);
-    terminate_mel_vlc(&mel, &vlc);
-
-    //copy to elastic
-    lengths[0] = mel.pos + vlc.pos + ms.pos;
-    elastic->get_buffer(mel.pos + vlc.pos + ms.pos, coded);
-    memcpy(coded->buf, ms.buf, ms.pos);
-    memcpy(coded->buf + ms.pos, mel.buf, mel.pos);
-    memcpy(coded->buf + ms.pos + mel.pos, vlc.buf - vlc.pos + 1, vlc.pos);
-
-    // put in the interface locator word
-    ui32 num_bytes = mel.pos + vlc.pos;
-    coded->buf[lengths[0]-1] = (ui8)(num_bytes >> 4);
-    coded->buf[lengths[0]-2] = coded->buf[lengths[0]-2] & 0xF0;
-    coded->buf[lengths[0]-2] =
-        (ui8)(coded->buf[lengths[0]-2] | (num_bytes & 0xF));
-
-    coded->avail_size -= lengths[0];
-}
-
-} /* namespace local */
-} /* namespace ojph */
-
+  } // !local
+} // !ojph
