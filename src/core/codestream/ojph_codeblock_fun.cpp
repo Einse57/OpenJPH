@@ -251,7 +251,10 @@ namespace ojph {
         }
       #endif // !OJPH_DISABLE_AVX2
 
-      #if (defined(OJPH_ARCH_X86_64) && !defined(OJPH_DISABLE_AVX512))
+      // Apple Clang on Intel: leave encode_cb32 on the AVX2 encoder.
+      // See ojph_block_encoder_avx512.cpp.
+      #if (defined(OJPH_ARCH_X86_64) && !defined(OJPH_DISABLE_AVX512) \
+           && !defined(__apple_build_version__))
         if (get_cpu_ext_level() >= X86_CPU_EXT_LEVEL_AVX512) {
           encode_cb32 = ojph_encode_codeblock_avx512;
           bool result = initialize_block_encoder_tables_avx512();
